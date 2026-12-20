@@ -1,0 +1,430 @@
+package com.example.autonomous;
+
+import com.mojang.logging.LogUtils;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.client.render.RenderTickCounter;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.mob.HostileEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.screen.ScreenHandler;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
+import org.lwjgl.glfw.GLFW;
+import org.slf4j.Logger;
+
+import java.util.List;
+import java.util.Set;
+
+public class AutonomousClient implements ClientModInitializer {
+    public static final Logger LOG = LogUtils.getLogger();
+
+    private static final int[] MENU_KEYS = {
+        GLFW.GLFW_KEY_RIGHT_SHIFT, GLFW.GLFW_KEY_RIGHT_CONTROL, GLFW.GLFW_KEY_INSERT
+    };
+
+    private boolean prevDown;
+    private boolean greeted;
+
+    @Override
+    public void onInitializeClient() {
+        ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+        HudRenderCallback.EVENT.register(this::onHud);
+        LOG.info("Autonomous Client loaded, {} modules", Mods.ALL.size());
+    }
+
+    private void onTick(MinecraftClient mc) {
+        if (mc.player == null || mc.world == null) {
+            greeted = false;
+            prevDown = false;
+            return;
+        }
+
+        if (!greeted) {
+            greeted = true;
+            mc.player.sendMessage(Text.literal("[Autonomous] loaded. Menu: Right Shift / Right Ctrl / Insert"), false);
+        }
+
+        long window = mc.getWindow().getHandle();
+        boolean down = false;
+        for (int key : MENU_KEYS) {
+            if (GLFW.glfwGetKey(window, key) == GLFW.GLFW_PRESS) {
+                down = true;
+                break;
+            }
+        }
+
+        if (down && !prevDown) {
+            if (mc.currentScreen == null) {
+                mc.setScreen(new MenuScreen());
+            } else if (mc.currentScreen instanceof MenuScreen) {
+                mc.currentScreen.close();
+            }
+        }
+        prevDown = down;
+
+        for (Mod m : Mods.ALL) {
+            if (!m.isEnabled()) continue;
+            try {
+                m.onTick();
+            } catch (Throwable t) {
+                LOG.error("Module {} crashed and was disabled", m.name, t);
+                m.setEnabled(false);
+            }
+        }
+    }
+
+    private void onHud(DrawContext ctx, RenderTickCounter tickCounter) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc.player == null || mc.world == null || mc.options.hudHidden) return;
+
+        ctx.drawTextWithShadow(mc.textRenderer, "Autonomous | RShift", 5, 5, 0xFFFFFFFF);
+
+        int y = 17;
+        for (Mod m : Mods.ALL) {
+            if (!m.isEnabled()) continue;
+            ctx.drawTextWithShadow(mc.textRenderer, m.name, 5, y, 0xFF55FF55);
+            y += 10;
+        }
+
+        for (Mod m : Mods.ALL) {
+            if (!m.isEnabled()) continue;
+            try {
+                m.onHud(ctx);
+            } catch (Throwable t) {
+                LOG.error("Module {} HUD crashed and was disabled", m.name, t);
+                m.setEnabled(false);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ modules
+
+    abstract static class Mod {
+        protected static final MinecraftClient mc = MinecraftClient.getInstance();
+
+        final String name;
+        final String description;
+        private boolean enabled;
+
+        Mod(String name, String description) {
+            this.name = name;
+            this.description = description;
+        }
+
+        boolean isEnabled() { return enabled; }
+        void setEnabled(boolean enabled) { this.enabled = enabled; }
+        void toggle() { enabled = !enabled; }
+
+        void onTick() {}
+        void onHud(DrawContext ctx) {}
+    }
+
+    static final class Mods {
+        static final AuraPlus AURA = new AuraPlus();
+        static final AutoTrash TRASH = new AutoTrash();
+        static final PearlPredictor PEARL = new PearlPredictor();
+        static final TargetHud TARGET_HUD = new TargetHud();
+
+        static final List<Mod> ALL = List.of(AURA, TRASH, PEARL, TARGET_HUD);
+
+        private Mods() {}
+    }
+
+    static class AuraPlus extends Mod {
+        double range = 3.8;
+        boolean players = true;
+        boolean mobs = false;
+        boolean rotate = true;
+        boolean requireSight = true;
+
+        AuraPlus() {
+            super("AuraPlus", "Attacks the nearest target when the attack cooldown is full.");
+        }
+
+        @Override
+        void onTick() {
+            PlayerEntity me = mc.player;
+            if (me == null || mc.world == null || mc.interactionManager == null) return;
+            if (!me.isAlive() || me.isUsingItem()) return;
+            if (me.getAttackCooldownProgress(0.5f) < 1.0f) return;
+
+            LivingEntity target = findTarget(me);
+            if (target == null) return;
+
+            if (rotate) face(me, target);
+
+            mc.interactionManager.attackEntity(me, target);
+            me.swingHand(Hand.MAIN_HAND);
+        }
+
+        private LivingEntity findTarget(PlayerEntity me) {
+            LivingEntity best = null;
+            double bestDist = Double.MAX_VALUE;
+
+            for (Entity e : mc.world.getEntities()) {
+                if (e == me || !(e instanceof LivingEntity living) || !living.isAlive()) continue;
+
+                boolean isPlayer = e instanceof PlayerEntity;
+                boolean isHostile = e instanceof HostileEntity;
+                if (!(isPlayer && players) && !(isHostile && mobs)) continue;
+
+                double d = me.distanceTo(e);
+                if (d > range) continue;
+                if (requireSight && !me.canSee(e)) continue;
+
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = living;
+                }
+            }
+            return best;
+        }
+
+        private void face(PlayerEntity me, LivingEntity target) {
+            Vec3d eye = me.getEyePos();
+            Vec3d c = target.getBoundingBox().getCenter();
+            double dx = c.x - eye.x;
+            double dy = c.y - eye.y;
+            double dz = c.z - eye.z;
+            double flat = Math.sqrt(dx * dx + dz * dz);
+
+            me.setYaw((float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0));
+            me.setPitch((float) -Math.toDegrees(Math.atan2(dy, flat)));
+        }
+    }
+
+    static class AutoTrash extends Mod {
+        static final Set<Item> TRASH = Set.of(
+            Items.ROTTEN_FLESH, Items.SPIDER_EYE, Items.POISONOUS_POTATO, Items.COBBLESTONE
+        );
+
+        int delay = 4;
+        private int timer;
+
+        AutoTrash() {
+            super("AutoTrash", "Drops junk items from the inventory.");
+        }
+
+        @Override
+        void onTick() {
+            if (mc.player == null || mc.interactionManager == null) return;
+            if (mc.currentScreen != null) return;
+
+            if (timer > 0) {
+                timer--;
+                return;
+            }
+
+            ScreenHandler handler = mc.player.playerScreenHandler;
+            for (int i = 9; i <= 44; i++) {
+                ItemStack stack = handler.getSlot(i).getStack();
+                if (stack.isEmpty() || !TRASH.contains(stack.getItem())) continue;
+
+                mc.interactionManager.clickSlot(handler.syncId, i, 1, SlotActionType.THROW, mc.player);
+                timer = delay;
+                return;
+            }
+        }
+    }
+
+    static class PearlPredictor extends Mod {
+        private Vec3d landing;
+
+        PearlPredictor() {
+            super("PearlPredictor", "Shows where the ender pearl in your hand will land.");
+        }
+
+        @Override
+        void onTick() {
+            landing = null;
+            PlayerEntity p = mc.player;
+            if (p == null || mc.world == null) return;
+            if (!p.getMainHandStack().isOf(Items.ENDER_PEARL) && !p.getOffHandStack().isOf(Items.ENDER_PEARL)) return;
+
+            Vec3d pos = p.getEyePos().subtract(0, 0.1, 0);
+            Vec3d pv = p.getVelocity();
+            Vec3d vel = p.getRotationVec(1.0f).multiply(1.5)
+                .add(pv.x, p.isOnGround() ? 0 : pv.y, pv.z);
+
+            for (int i = 0; i < 150; i++) {
+                Vec3d next = pos.add(vel);
+
+                BlockHitResult hit = mc.world.raycast(new RaycastContext(
+                    pos, next, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
+
+                if (hit.getType() != HitResult.Type.MISS) {
+                    landing = hit.getPos();
+                    return;
+                }
+
+                pos = next;
+                vel = vel.multiply(0.99).subtract(0, 0.03, 0);
+                if (pos.y < mc.world.getBottomY()) return;
+            }
+        }
+
+        @Override
+        void onHud(DrawContext ctx) {
+            if (landing == null || mc.player == null) return;
+
+            String text = String.format("Pearl: %.0f %.0f %.0f  (%.1fm)",
+                landing.x, landing.y, landing.z, mc.player.getEyePos().distanceTo(landing));
+
+            int x = ctx.getScaledWindowWidth() / 2 - mc.textRenderer.getWidth(text) / 2;
+            int y = ctx.getScaledWindowHeight() / 2 + 20;
+            ctx.drawTextWithShadow(mc.textRenderer, text, x, y, 0xFFC864FF);
+        }
+    }
+
+    static class TargetHud extends Mod {
+        TargetHud() {
+            super("TargetHUD", "Shows HP, armor and held item of the nearest player.");
+        }
+
+        @Override
+        void onHud(DrawContext ctx) {
+            if (mc.player == null || mc.world == null) return;
+
+            PlayerEntity target = null;
+            double best = Double.MAX_VALUE;
+            for (PlayerEntity p : mc.world.getPlayers()) {
+                if (p == mc.player) continue;
+                double d = mc.player.distanceTo(p);
+                if (d < best) {
+                    best = d;
+                    target = p;
+                }
+            }
+
+            int x = 5;
+            int y = 60;
+
+            if (target == null) {
+                ctx.drawTextWithShadow(mc.textRenderer, "Target: none", x, y, 0xFFFFFFFF);
+                return;
+            }
+
+            String item = target.getMainHandStack().isEmpty() ? "-" : target.getMainHandStack().getName().getString();
+            int hpColor = target.getHealth() < 8 ? 0xFFFF5A5A : 0xFFFFFFFF;
+
+            ctx.drawTextWithShadow(mc.textRenderer,
+                String.format("%s  %.1fm", target.getName().getString(), best), x, y, 0xFFFFFFFF);
+            ctx.drawTextWithShadow(mc.textRenderer,
+                String.format("HP: %.1f/%.0f   Armor: %d", target.getHealth(), target.getMaxHealth(), target.getArmor()),
+                x, y + 10, hpColor);
+            ctx.drawTextWithShadow(mc.textRenderer, "Item: " + item, x, y + 20, 0xFFFFFFFF);
+        }
+    }
+
+    // --------------------------------------------------------------------- menu
+
+    static class MenuScreen extends Screen {
+        private static final double[] RANGES = {3.0, 3.5, 3.8, 4.5, 5.0, 6.0};
+
+        MenuScreen() {
+            super(Text.literal("Autonomous Client"));
+        }
+
+        @Override
+        protected void init() {
+            int left = width / 2 - 155;
+            int right = width / 2 + 5;
+            int top = height / 2 - 60;
+            int step = 24;
+
+            int row = 0;
+            for (Mod m : Mods.ALL) {
+                addDrawableChild(ButtonWidget.builder(label(m.name, m.isEnabled()), b -> {
+                    m.toggle();
+                    clearAndInit();
+                }).dimensions(left, top + row * step, 150, 20).build());
+                row++;
+            }
+
+            AuraPlus aura = Mods.AURA;
+            int r = 0;
+
+            addDrawableChild(ButtonWidget.builder(Text.literal("Aura range: " + aura.range), b -> {
+                int idx = 0;
+                for (int i = 0; i < RANGES.length; i++) {
+                    if (RANGES[i] == aura.range) idx = i;
+                }
+                aura.range = RANGES[(idx + 1) % RANGES.length];
+                clearAndInit();
+            }).dimensions(right, top + r++ * step, 150, 20).build());
+
+            addDrawableChild(ButtonWidget.builder(label("Aura: players", aura.players), b -> {
+                aura.players = !aura.players;
+                clearAndInit();
+            }).dimensions(right, top + r++ * step, 150, 20).build());
+
+            addDrawableChild(ButtonWidget.builder(label("Aura: mobs", aura.mobs), b -> {
+                aura.mobs = !aura.mobs;
+                clearAndInit();
+            }).dimensions(right, top + r++ * step, 150, 20).build());
+
+            addDrawableChild(ButtonWidget.builder(label("Aura: rotate", aura.rotate), b -> {
+                aura.rotate = !aura.rotate;
+                clearAndInit();
+            }).dimensions(right, top + r++ * step, 150, 20).build());
+
+            addDrawableChild(ButtonWidget.builder(label("Aura: line of sight", aura.requireSight), b -> {
+                aura.requireSight = !aura.requireSight;
+                clearAndInit();
+            }).dimensions(right, top + r * step, 150, 20).build());
+
+            addDrawableChild(ButtonWidget.builder(Text.literal("Close"), b -> close())
+                .dimensions(width / 2 - 50, top + 6 * step, 100, 20).build());
+        }
+
+        private static Text label(String name, boolean on) {
+            return Text.literal(name + ": " + (on ? "ON" : "OFF"));
+        }
+
+        @Override
+        public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+            super.render(ctx, mouseX, mouseY, delta);
+            ctx.drawCenteredTextWithShadow(textRenderer, title, width / 2, height / 2 - 90, 0xFFFFFFFF);
+        }
+
+        @Override
+        public boolean shouldPause() {
+            return false;
+        }
+    }
+}
+
+{
+  "schemaVersion": 1,
+  "id": "autonomous-client",
+  "version": "${version}",
+  "name": "Autonomous Client",
+  "description": "Standalone Fabric client mod: AuraPlus, AutoTrash, PearlPredictor, TargetHUD.",
+  "authors": ["You"],
+  "license": "CC0-1.0",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.example.autonomous.AutonomousClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.4",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
